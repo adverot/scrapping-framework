@@ -3,7 +3,8 @@ import path from 'path';
 import pipeline from './pipeline.js';
 import enrich from './enrich.js';
 import chalk from 'chalk';
-import { convertToCsv } from './utils.js';
+import { convertToCsv, getStep, setStep } from './utils.js';
+import { loadCompaniesFromCsv } from './csv-loader.js';
 
 /**
  * Fonction principale qui orchestre l'ensemble du pipeline de scraping.
@@ -14,8 +15,12 @@ async function main() {
     let args = process.argv.slice(2);
     if (args[0] === '--') args = args.slice(1);
 
-    // Le premier argument est le nom de la source.
-    const sourceName = args[0];
+    // Détecter le mode d'enrichissement CSV
+    const enrichCsvFlagIndex = args.findIndex(arg => arg === '--enrich-csv');
+    const isEnrichCsvMode = enrichCsvFlagIndex !== -1;
+
+    // Le premier argument est le nom de la source, ou le nom du fichier CSV.
+    const sourceName = isEnrichCsvMode ? (args[enrichCsvFlagIndex + 1] ? path.basename(args[enrichCsvFlagIndex + 1], '.csv') : undefined) : args[0];
     // Le deuxième argument (optionnel) est le mode ('test').
     const isTestMode = args[1] === 'test';
 
@@ -54,53 +59,87 @@ async function main() {
 
     console.log(chalk.bgBlueBright.black(`\n\n--- 🚀 DÉMARRAGE DU PIPELINE COMPLET POUR LA SOURCE : ${sourceName} ---\n`));
 
+    // Si on est en mode enrichissement CSV, on exécute un pipeline dédié.
+    if (isEnrichCsvMode) {
+        const csvFilePath = args[enrichCsvFlagIndex + 1];
+        if (!csvFilePath) {
+            console.error("❌ Erreur : Vous devez spécifier le chemin du fichier CSV après --enrich-csv.");
+            process.exit(1);
+        }
+        console.log(chalk.yellow(`Mode d'enrichissement CSV activé pour le fichier : ${csvFilePath}`));
+
+        try {
+            // 1. Charger les données depuis le CSV
+            const companiesFromCsv = loadCompaniesFromCsv(csvFilePath); // La fonction est synchrone
+            console.log(`-> ${companiesFromCsv.length} entreprises chargées depuis le CSV.`);
+
+            // 2. Sauvegarder ces données comme si elles venaient de l'étape "details"
+            await setStep(sourceName, 'details', companiesFromCsv, isTestMode);
+
+            // 3. Lancer les étapes d'enrichissement et de conversion
+            await runEnrichmentPipeline(sourceName, isTestMode);
+            return; // Termine l'exécution ici.
+        } catch (error) {
+            handleCriticalError(error);
+        }
+    }
+
     try {
         // 3. Importer dynamiquement le module scraper correspondant
         const scraperPath = `./scrapers/${sourceName}.js`;
         const scraperModule = await import(scraperPath);
         const scraper = scraperModule.default; // On récupère l'objet exporté par "export default"
 
-        // 4. Lancer le pipeline avec la configuration dynamique
-        // Étape 1 : Récupère la liste des URLs
-        await pipeline.runGetListStep(sourceName, scraper, isTestMode);
-
-        // Étape 2 : Scrape les détails de chaque page
-        await pipeline.runGetDetailsStep(sourceName, scraper, isTestMode);
-
-        // Étape 3a : Enrichit avec l'API SIRENE
-        await enrich.enrichWithSirene(sourceName, isTestMode);
-
-        // Étape 3b : Enrichit avec les URLs LinkedIn
-        await enrich.enrichWithLinkedIn(sourceName, isTestMode);
-
-        // Étape 4 : Convertit les données finales en fichiers CSV
-        await convertToCsv(sourceName, isTestMode);
-
-        console.log(chalk.bgBlueBright.black(`\n\n--- ✅ PIPELINE TERMINÉ AVEC SUCCÈS POUR LA SOURCE : ${sourceName} ---\n`));
-
-    } catch (error) {
-        if (error.code === 'ERR_MODULE_NOT_FOUND') {
-            console.error(chalk.red.bold(`\n\n--- ❌ ERREUR CRITIQUE ---`));
-            console.error(`Le scraper pour la source "${sourceName}" n'a pas été trouvé.`);
-            console.error(`Veuillez vérifier qu'un fichier nommé "${sourceName}.js" existe bien dans le dossier "/scrapers".`);
+        // 4. Lancer le pipeline
+        if (scraper.directDetails) {
+            console.log(chalk.yellow('Scraper avec détails directs détecté. Étapes 1 & 2 fusionnées.'));
+            const stepName = 'details';
+            const existingDetails = await getStep(sourceName, stepName, isTestMode);
+            if (existingDetails.length > 0) {
+                console.log(`✅ Étapes 1 & 2 déjà complétées. ${existingDetails.length} entreprises trouvées.`);
+            } else {
+                console.log(`-> Lancement de la collecte des détails pour ${sourceName}...`);
+                const detailsList = await scraper.getList(isTestMode);
+                await setStep(sourceName, stepName, detailsList, isTestMode);
+                console.log(`✅ Étapes 1 & 2 terminées. ${detailsList.length} détails sauvegardés.`);
+            }
         } else {
-            console.error(chalk.red.bold("\n\n--- ❌ UNE ERREUR CRITIQUE A ARRÊTÉ LE PIPELINE ---"));
-            console.error(error);
+            // Étape 1 : Récupère la liste des URLs
+            await pipeline.runGetListStep(sourceName, scraper, isTestMode);
+
+            // Étape 2 : Scrape les détails de chaque page
+            await pipeline.runGetDetailsStep(sourceName, scraper, isTestMode);
         }
-        process.exit(1);
+
+        // Lancer les étapes d'enrichissement
+        await runEnrichmentPipeline(sourceName, isTestMode);
+    } catch (error) {
+        handleCriticalError(error, sourceName);
     }
+}
+async function runEnrichmentPipeline(sourceName, isTestMode) {
+    // Étape 3a : Enrichit avec l'API SIRENE
+    await enrich.enrichWithSirene(sourceName, isTestMode);
+
+    // Étape 3b : Enrichit avec les URLs LinkedIn
+    await enrich.enrichWithLinkedIn(sourceName, isTestMode);
+
+    // Étape 4 : Convertit les données finales en fichiers CSV
+    await convertToCsv(sourceName, isTestMode);
+
+    console.log(chalk.bgBlueBright.black(`\n\n--- ✅ PIPELINE TERMINÉ AVEC SUCCÈS POUR LA SOURCE : ${sourceName} ---\n`));
+}
+
+function handleCriticalError(error, sourceName = '') {
+    if (error.code === 'ERR_MODULE_NOT_FOUND') {
+        console.error(chalk.red.bold(`\n\n--- ❌ ERREUR CRITIQUE ---`));
+        console.error(`Le scraper pour la source "${sourceName}" n'a pas été trouvé.`);
+        console.error(`Veuillez vérifier qu'un fichier nommé "${sourceName}.js" existe bien dans le dossier "/scrapers".`);
+    } else {
+        console.error(chalk.red.bold("\n\n--- ❌ UNE ERREUR CRITIQUE A ARRÊTÉ LE PIPELINE ---"));
+        console.error(error);
+    }
+    process.exit(1);
 }
 
 main();
-
-// --- PISTES D'AMÉLIORATION FUTURES ---
-
-// TODO - Parallélisation: Intégrer une librairie comme 'p-limit' pour paralléliser les étapes longues (ex: runGetDetailsStep, enrichWithLinkedIn) afin d'accélérer le traitement des grosses sources.
-
-// TODO - Gestion des Proxies: Ajouter un système de rotation de proxies (via un service externe) dans les requêtes fetch et Puppeteer pour éviter les blocages d'IP lors de scraping à grande échelle.
-
-// TODO - Gestion des CAPTCHAs: Implémenter une solution de résolution de CAPTCHA (ex: 2Captcha, Anti-Captcha) pour gérer les blocages sur les sites qui en présentent (notamment Google/DuckDuckGo lors de la recherche LinkedIn).
-
-// TODO - Intégration Google Sheets: Créer une interface via Google Apps Script pour piloter le pipeline depuis une feuille de calcul. Cela impliquerait probablement de transformer ce script en une API ou un service cloud (ex: Google Cloud Function) que le Google Sheet pourrait appeler pour lancer les tâches et récupérer les résultats.
-
-// TODO - Sécurité: Si des clés d'API ou des identifiants sont ajoutés à l'avenir, les déplacer dans un fichier .env et utiliser une librairie comme 'dotenv' pour les charger, au lieu de les coder en dur.
